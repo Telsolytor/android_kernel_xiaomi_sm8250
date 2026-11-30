@@ -51,9 +51,9 @@ on:
         default: "https://github.com/JackA1ltman/NonGKI_Kernel_Build_2nd.git"
         type: string
       susfs_branch:
-        description: "SUSFS 补丁仓库分支（默认 main）"
+        description: "SUSFS 补丁仓库分支（默认 mainline）"
         required: false
-        default: "main"
+        default: "mainline"
         type: string
       lto_mode:
         description: "LTO 优化模式（GitHub Actions 免费 Runner 推荐 none 或 thin，避免 Full LTO 触发 OOM）"
