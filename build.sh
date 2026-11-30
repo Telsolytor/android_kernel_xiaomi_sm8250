@@ -17,7 +17,7 @@ ENABLE_BAKASU="${ENABLE_BAKASU:-true}"                 # true | false
 ENABLE_SUSFS="${ENABLE_SUSFS:-true}"                   # true | false
 BAKASU_BRANCH="${BAKASU_BRANCH:-main}"
 SUSFS_REPO="${SUSFS_REPO:-https://github.com/JackA1ltman/NonGKI_Kernel_Build_2nd.git}"
-SUSFS_BRANCH="${SUSFS_BRANCH:-main}"
+SUSFS_BRANCH="${SUSFS_BRANCH:-mainline}"
 LTO_MODE="${LTO_MODE:-thin}"                           # none | thin
 TOOLCHAIN_DIR="${TOOLCHAIN_DIR:-${HOME}/zyc-clang}"
 CCACHE_DIR="${CCACHE_DIR:-${HOME}/.cache/ccache_sm8250}"
@@ -183,7 +183,11 @@ integrate_susfs() {
     local susfs_tmp="${KERNEL_ROOT}/.susfs_tmp"
     rm -rf "${susfs_tmp}"
     log "正在拉取 SUSFS 补丁仓库: ${SUSFS_REPO} (分支: ${SUSFS_BRANCH})..."
-    git clone --depth=1 -b "${SUSFS_BRANCH}" "${SUSFS_REPO}" "${susfs_tmp}"
+    if [[ -n "${SUSFS_BRANCH}" ]]; then
+        git clone --depth=1 -b "${SUSFS_BRANCH}" "${SUSFS_REPO}" "${susfs_tmp}"
+    else
+        git clone --depth=1 "${SUSFS_REPO}" "${susfs_tmp}"
+    fi
 
     # 模式 A: JackA1ltman/NonGKI_Kernel_Build_2nd 风格 (SUSFS v2.4.0 + susfs_inline_hook_patches.sh)
     if [[ -f "${susfs_tmp}/Patches/Patch/susfs_patch_to_4.19.patch" ]]; then
