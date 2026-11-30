@@ -1,0 +1,192 @@
+name: Build Xiaomi SM8250 Kernel (BakaSU + SUSFS)
+
+on:
+  workflow_dispatch:
+    inputs:
+      device:
+        description: "目标设备代号（单设备构建）"
+        required: true
+        default: "alioth"
+        type: choice
+        options:
+          - alioth   # Redmi K40 / POCO F3 / Mi 11X
+          - munch    # Redmi K40S / POCO F4
+          - lmi      # Redmi K30 Pro / POCO F2 Pro
+          - apollo   # Redmi K30S Ultra / Mi 10T / 10T Pro
+          - umi      # Mi 10
+          - cmi      # Mi 10 Pro
+          - cas      # Mi 10 Ultra
+          - thyme    # Mi 10S
+          - psyche   # Xiaomi 12X
+          - elish    # Xiaomi Pad 5 Pro
+          - enuma    # Xiaomi Pad 5 Pro 5G
+          - dagu     # Xiaomi Pad 5 Pro 12.4
+          - pipa     # Xiaomi Pad 6
+      os_type:
+        description: "ROM 类型（SM8250 显示驱动不同，AOSP 与 MIUI/HyperOS 不可混刷）"
+        required: true
+        default: "aosp"
+        type: choice
+        options:
+          - aosp
+          - miui
+      enable_bakasu:
+        description: "集成 BakaSU (内置模式)"
+        required: true
+        default: true
+        type: boolean
+      enable_susfs:
+        description: "集成 SUSFS（需同时开启 BakaSU）"
+        required: true
+        default: true
+        type: boolean
+      bakasu_branch:
+        description: "BakaSU 分支或 Tag（默认 main）"
+        required: false
+        default: "main"
+        type: string
+      susfs_repo:
+        description: "SUSFS 补丁仓库地址（默认 simonpunk/susfs4ksu；也可替换为社区 4.19 v2.x 移植仓库）"
+        required: false
+        default: "https://gitlab.com/simonpunk/susfs4ksu.git"
+        type: string
+      susfs_branch:
+        description: "SUSFS 补丁分支（默认 kernel-4.19）"
+        required: false
+        default: "kernel-4.19"
+        type: string
+      lto_mode:
+        description: "LTO 优化模式（GitHub Actions 免费 Runner 推荐 none 或 thin，避免 Full LTO 触发 OOM）"
+        required: true
+        default: "thin"
+        type: choice
+        options:
+          - none
+          - thin
+      upload_release:
+        description: "构建完成后同时发布到 GitHub Release"
+        required: false
+        default: false
+        type: boolean
+
+permissions:
+  contents: write
+
+jobs:
+  build-kernel:
+    name: Build ${{ inputs.device }} (${{ inputs.os_type }})
+    runs-on: ubuntu-22.04
+
+    env:
+      TARGET_DEVICE: ${{ inputs.device }}
+      OS_TYPE: ${{ inputs.os_type }}
+      ENABLE_BAKASU: ${{ inputs.enable_bakasu }}
+      ENABLE_SUSFS: ${{ inputs.enable_susfs }}
+      BAKASU_BRANCH: ${{ inputs.bakasu_branch }}
+      SUSFS_REPO: ${{ inputs.susfs_repo }}
+      SUSFS_BRANCH: ${{ inputs.susfs_branch }}
+      LTO_MODE: ${{ inputs.lto_mode }}
+      TOOLCHAIN_DIR: ${{ github.workspace }}/toolchain/zyc-clang
+      CCACHE_DIR: ${{ github.workspace }}/.ccache
+      ANYKERNEL_REPO: https://github.com/liyafe1997/AnyKernel3.git
+      ANYKERNEL_BRANCH: kona
+      PACK_DTBO: "false"
+
+    steps:
+      - name: Maximize disk space
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL
+          df -h
+
+      - name: Checkout kernel source
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+          submodules: recursive
+
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            bc bison build-essential ccache cpio curl flex git kmod \
+            libelf-dev libncurses-dev libssl-dev lld lz4 patch \
+            python-is-python3 python3 tar unzip wget xz-utils zip \
+            gcc-aarch64-linux-gnu gcc-arm-linux-gnueabi
+
+      - name: Cache ZyC-Clang toolchain
+        id: cache-clang
+        uses: actions/cache@v4
+        with:
+          path: ${{ env.TOOLCHAIN_DIR }}
+          key: zyc-clang-15-${{ runner.os }}-v1
+
+      - name: Download ZyC-Clang toolchain
+        if: steps.cache-clang.outputs.cache-hit != 'true'
+        run: |
+          mkdir -p "${TOOLCHAIN_DIR}"
+          CLANG_URL="$(curl -sL "https://api.github.com/repos/ZyCromerZ/Clang/releases" \
+            | python3 -c '
+          import json, sys
+          releases = json.load(sys.stdin)
+          for rel in releases:
+              for asset in rel.get("assets", []):
+                  name = asset.get("name", "")
+                  if name.startswith("Clang-15.") and name.endswith(".tar.gz"):
+                      print(asset["browser_download_url"])
+                      sys.exit(0)
+          for rel in releases:
+              for asset in rel.get("assets", []):
+                  name = asset.get("name", "")
+                  if name.startswith("Clang-") and name.endswith(".tar.gz"):
+                      print(asset["browser_download_url"])
+                      sys.exit(0)
+          sys.exit(1)
+          ')"
+          echo "Downloading toolchain from: ${CLANG_URL}"
+          curl -L --retry 3 -o /tmp/zyc-clang.tar.gz "${CLANG_URL}"
+          tar -xzf /tmp/zyc-clang.tar.gz -C "${TOOLCHAIN_DIR}"
+          rm -f /tmp/zyc-clang.tar.gz
+
+      - name: Cache ccache
+        uses: actions/cache@v4
+        with:
+          path: ${{ env.CCACHE_DIR }}
+          key: ccache-${{ inputs.device }}-${{ inputs.os_type }}-${{ github.sha }}
+          restore-keys: |
+            ccache-${{ inputs.device }}-${{ inputs.os_type }}-
+            ccache-${{ inputs.device }}-
+
+      - name: Build kernel with build.sh
+        id: build
+        run: |
+          chmod +x ./build.sh
+          ./build.sh
+          ZIP_FILE="$(ls -1t dist/*.zip | head -n 1)"
+          if [ -z "${ZIP_FILE}" ] || [ ! -f "${ZIP_FILE}" ]; then
+            echo "::error::未找到生成的 AnyKernel3 刷机包"
+            exit 1
+          fi
+          echo "zip_path=${ZIP_FILE}" >> "${GITHUB_OUTPUT}"
+          echo "zip_name=$(basename "${ZIP_FILE}")" >> "${GITHUB_OUTPUT}"
+
+      - name: Upload kernel artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ steps.build.outputs.zip_name }}
+          path: ${{ steps.build.outputs.zip_path }}
+          retention-days: 14
+
+      - name: Create GitHub Release (Optional)
+        if: inputs.upload_release == true
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: build-${{ inputs.device }}-${{ inputs.os_type }}-${{ github.run_number }}
+          name: "SM8250 Kernel | ${{ inputs.device }} | ${{ inputs.os_type }} | #${{ github.run_number }}"
+          body: |
+            - **Device**: `${{ inputs.device }}`
+            - **ROM Type**: `${{ inputs.os_type }}`
+            - **BakaSU**: `${{ inputs.enable_bakasu }}` (`${{ inputs.bakasu_branch }}`)
+            - **SUSFS**: `${{ inputs.enable_susfs }}` (`${{ inputs.susfs_branch }}`)
+            - **LTO**: `${{ inputs.lto_mode }}`
+            - **Note**: 本刷机包默认不包含 `dtbo.img`（避免 SM8250 锁屏闪屏至最高亮度问题），刷机后将保留 ROM 原厂 `dtbo`。
+          files: ${{ steps.build.outputs.zip_path }}
