@@ -36,7 +36,7 @@ on:
         default: true
         type: boolean
       enable_susfs:
-        description: "集成 SUSFS（需同时开启 BakaSU）"
+        description: "集成 SUSFS v2.4.0 + Inline Hooks（需同时开启 BakaSU）"
         required: true
         default: true
         type: boolean
@@ -46,14 +46,14 @@ on:
         default: "main"
         type: string
       susfs_repo:
-        description: "SUSFS 补丁仓库地址（默认 simonpunk/susfs4ksu；也可替换为社区 4.19 v2.x 移植仓库）"
+        description: "SUSFS 4.19 补丁仓库（默认 JackA1ltman/NonGKI_Kernel_Build_2nd，内置 SUSFS v2.4.0 与 BakaSU 兼容 inline hooks）"
         required: false
-        default: "https://gitlab.com/simonpunk/susfs4ksu.git"
+        default: "https://github.com/JackA1ltman/NonGKI_Kernel_Build_2nd.git"
         type: string
       susfs_branch:
-        description: "SUSFS 补丁分支（默认 kernel-4.19）"
+        description: "SUSFS 补丁仓库分支（默认 main）"
         required: false
-        default: "kernel-4.19"
+        default: "main"
         type: string
       lto_mode:
         description: "LTO 优化模式（GitHub Actions 免费 Runner 推荐 none 或 thin，避免 Full LTO 触发 OOM）"
@@ -186,7 +186,7 @@ jobs:
             - **Device**: `${{ inputs.device }}`
             - **ROM Type**: `${{ inputs.os_type }}`
             - **BakaSU**: `${{ inputs.enable_bakasu }}` (`${{ inputs.bakasu_branch }}`)
-            - **SUSFS**: `${{ inputs.enable_susfs }}` (`${{ inputs.susfs_branch }}`)
+            - **SUSFS**: `${{ inputs.enable_susfs }}` (`${{ inputs.susfs_repo }}` @ `${{ inputs.susfs_branch }}`)
             - **LTO**: `${{ inputs.lto_mode }}`
             - **Note**: 本刷机包默认不包含 `dtbo.img`（避免 SM8250 锁屏闪屏至最高亮度问题），刷机后将保留 ROM 原厂 `dtbo`。
           files: ${{ steps.build.outputs.zip_path }}
