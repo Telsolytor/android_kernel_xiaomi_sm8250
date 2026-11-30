@@ -2,7 +2,7 @@
 set -euo pipefail
 
 # ==============================================================================
-# Xiaomi SM8250 (Linux 4.19) Kernel Build Script with BakaSU + SUSFS
+# Xiaomi SM8250 (Linux 4.19.325) Kernel Build Script with BakaSU + SUSFS v2.4.0
 # 适配仓库: Telsolytor/android_kernel_xiaomi_sm8250 (android17-aptusitu)
 # 兼容: 单一设备构建 / AOSP 与 MIUI(HyperOS) 区分 / AnyKernel3 打包
 # ==============================================================================
@@ -16,8 +16,8 @@ OS_TYPE="${OS_TYPE:-${2:-aosp}}"                       # aosp | miui
 ENABLE_BAKASU="${ENABLE_BAKASU:-true}"                 # true | false
 ENABLE_SUSFS="${ENABLE_SUSFS:-true}"                   # true | false
 BAKASU_BRANCH="${BAKASU_BRANCH:-main}"
-SUSFS_REPO="${SUSFS_REPO:-https://gitlab.com/simonpunk/susfs4ksu.git}"
-SUSFS_BRANCH="${SUSFS_BRANCH:-kernel-4.19}"
+SUSFS_REPO="${SUSFS_REPO:-https://github.com/JackA1ltman/NonGKI_Kernel_Build_2nd.git}"
+SUSFS_BRANCH="${SUSFS_BRANCH:-main}"
 LTO_MODE="${LTO_MODE:-thin}"                           # none | thin
 TOOLCHAIN_DIR="${TOOLCHAIN_DIR:-${HOME}/zyc-clang}"
 CCACHE_DIR="${CCACHE_DIR:-${HOME}/.cache/ccache_sm8250}"
@@ -120,6 +120,54 @@ integrate_bakasu() {
     fi
 }
 
+# --------- 2.1 修复 4.19.325 fs_context 下 fs/namespace.c 的唯一冲突 ---------
+fix_namespace_fs_context_hunk() {
+    local ns_file="${KERNEL_ROOT}/fs/namespace.c"
+    if [[ ! -f "${ns_file}.rej" ]]; then
+        return 0
+    fi
+
+    log "检测到 fs/namespace.c 存在 4.19.325 fs_context (vfs_create_mount) 补丁偏移，正在自动修补..."
+    python3 - "${ns_file}" << 'EOF'
+import sys
+
+path = sys.argv[1]
+txt = open(path, encoding="utf-8").read()
+
+if "susfs_alloc_non_unshare_ksu_vfsmnt(fc->source" in txt:
+    print("[INFO] vfs_create_mount 已包含 SUSFS 钩子，跳过。")
+    sys.exit(0)
+
+needle = '\tmnt = alloc_vfsmnt(fc->source ?: "none");\n'
+if needle not in txt:
+    print("[ERROR] 未在 fs/namespace.c 中找到 vfs_create_mount 的 alloc_vfsmnt 调用点！", file=sys.stderr)
+    sys.exit(1)
+
+replacement = '''#ifdef CONFIG_KSU_SUSFS_SUS_MOUNT
+\t// - We will just stop checking for ksu process if /sdcard/Android is accessible,
+\t//   for the sake of performance
+\tif (static_branch_unlikely(&susfs_is_sdcard_android_data_not_decrypted)) {
+\t\tif (susfs_is_current_ksu_domain()) {
+\t\t\tmnt = susfs_alloc_non_unshare_ksu_vfsmnt(fc->source ?: "none");
+\t\t\tgoto bypass_orig_flow;
+\t\t}
+\t}
+#endif // #ifdef CONFIG_KSU_SUSFS_SUS_MOUNT
+
+\tmnt = alloc_vfsmnt(fc->source ?: "none");
+
+#ifdef CONFIG_KSU_SUSFS_SUS_MOUNT
+bypass_orig_flow:
+#endif // #ifdef CONFIG_KSU_SUSFS_SUS_MOUNT
+'''
+
+txt = txt.replace(needle, replacement, 1)
+open(path, "w", encoding="utf-8").write(txt)
+print("[INFO] 已自动修补 fs/namespace.c 中的 vfs_create_mount()。")
+EOF
+    rm -f "${ns_file}.rej" "${ns_file}.orig"
+}
+
 # ------------------------------ 2. 集成 SUSFS -------------------------------
 integrate_susfs() {
     if [[ "${ENABLE_SUSFS}" != "true" ]]; then
@@ -137,34 +185,51 @@ integrate_susfs() {
     log "正在拉取 SUSFS 补丁仓库: ${SUSFS_REPO} (分支: ${SUSFS_BRANCH})..."
     git clone --depth=1 -b "${SUSFS_BRANCH}" "${SUSFS_REPO}" "${susfs_tmp}"
 
-    local patch_dir="${susfs_tmp}/kernel_patches"
-    if [[ ! -d "${patch_dir}" ]]; then
-        err "未在 ${SUSFS_REPO} 中找到 kernel_patches 目录，请检查 SUSFS_REPO 与 SUSFS_BRANCH。"
-    fi
+    # 模式 A: JackA1ltman/NonGKI_Kernel_Build_2nd 风格 (SUSFS v2.4.0 + susfs_inline_hook_patches.sh)
+    if [[ -f "${susfs_tmp}/Patches/Patch/susfs_patch_to_4.19.patch" ]]; then
+        log "检测到 NonGKI_Kernel_Build_2nd 补丁包，正在应用 susfs_patch_to_4.19.patch (SUSFS v2.4.0)..."
+        patch -p1 --fuzz=3 --forward --no-backup-if-mismatch < "${susfs_tmp}/Patches/Patch/susfs_patch_to_4.19.patch" || true
 
-    log "复制 SUSFS 核心源码文件到内核树..."
-    cp -f "${patch_dir}/fs/susfs.c" "${KERNEL_ROOT}/fs/susfs.c"
-    cp -f "${patch_dir}/include/linux/susfs.h" "${KERNEL_ROOT}/include/linux/susfs.h"
-    if [[ -f "${patch_dir}/include/linux/susfs_def.h" ]]; then
-        cp -f "${patch_dir}/include/linux/susfs_def.h" "${KERNEL_ROOT}/include/linux/susfs_def.h"
-    fi
+        # 自动处理 4.19.325 backport fs_context 导致的 fs/namespace.c 唯一 hunk 冲突
+        fix_namespace_fs_context_hunk
 
-    # 查找 4.19 内核侧补丁；注意 BakaSU 已内置 SUSFS 支持，无需应用 10_enable_susfs_for_ksu.patch
-    local kernel_patch=""
-    kernel_patch="$(find "${patch_dir}" -maxdepth 2 -type f -name '50_add_susfs_in_kernel-4.19*.patch' | head -n 1 || true)"
-    if [[ -z "${kernel_patch}" ]]; then
-        kernel_patch="$(find "${patch_dir}" -maxdepth 2 -type f -name '50_add_susfs_*.patch' | head -n 1 || true)"
-    fi
+        local remaining_rejs
+        remaining_rejs="$(find "${KERNEL_ROOT}" -maxdepth 4 -name '*.rej' -print)"
+        if [[ -n "${remaining_rejs}" ]]; then
+            warn "仍存在未解决的补丁冲突文件："
+            echo "${remaining_rejs}"
+            for rej in ${remaining_rejs}; do
+                echo "=== ${rej} ==="
+                cat "${rej}"
+            done
+            err "SUSFS 补丁存在未解决冲突，终止构建。"
+        fi
 
-    if [[ -z "${kernel_patch}" ]]; then
-        err "未在 ${patch_dir} 中找到 50_add_susfs_*.patch 补丁文件。"
-    fi
+        if [[ -f "${susfs_tmp}/Patches/susfs_inline_hook_patches.sh" ]]; then
+            log "正在运行 susfs_inline_hook_patches.sh 注入 BakaSU 所需的 SUSFS inline hooks..."
+            bash "${susfs_tmp}/Patches/susfs_inline_hook_patches.sh"
+        fi
 
-    log "应用内核侧 SUSFS 补丁: $(basename "${kernel_patch}")..."
-    if ! patch -p1 --fuzz=3 --forward --no-backup-if-mismatch < "${kernel_patch}"; then
-        warn "应用 $(basename "${kernel_patch}") 时存在冲突，请检查上方 .rej 详情！"
-        find "${KERNEL_ROOT}" -maxdepth 4 -name '*.rej' -print
-        err "SUSFS 补丁未能干净应用，请先在本地解决 4.19.325 冲突并提交到仓库后再编译。"
+    # 模式 B: 传统 kernel_patches 目录结构 (如自定义 fork)
+    elif [[ -d "${susfs_tmp}/kernel_patches" ]]; then
+        local patch_dir="${susfs_tmp}/kernel_patches"
+        log "复制 SUSFS 核心源码文件到内核树..."
+        cp -f "${patch_dir}/fs/susfs.c" "${KERNEL_ROOT}/fs/susfs.c"
+        cp -f "${patch_dir}/include/linux/susfs.h" "${KERNEL_ROOT}/include/linux/susfs.h"
+        [[ -f "${patch_dir}/include/linux/susfs_def.h" ]] && cp -f "${patch_dir}/include/linux/susfs_def.h" "${KERNEL_ROOT}/include/linux/susfs_def.h"
+
+        local kernel_patch
+        kernel_patch="$(find "${patch_dir}" -maxdepth 2 -type f -name '50_add_susfs_in_kernel-4.19*.patch' | head -n 1 || true)"
+        [[ -z "${kernel_patch}" ]] && kernel_patch="$(find "${patch_dir}" -maxdepth 2 -type f -name '50_add_susfs_*.patch' | head -n 1 || true)"
+        [[ -z "${kernel_patch}" ]] && err "未在 ${patch_dir} 中找到 50_add_susfs_*.patch 补丁文件。"
+
+        log "应用内核侧 SUSFS 补丁: $(basename "${kernel_patch}")..."
+        if ! patch -p1 --fuzz=3 --forward --no-backup-if-mismatch < "${kernel_patch}"; then
+            find "${KERNEL_ROOT}" -maxdepth 4 -name '*.rej' -print
+            err "SUSFS 补丁未能干净应用，请检查 .rej 冲突或切换至 JackA1ltman/NonGKI_Kernel_Build_2nd。"
+        fi
+    else
+        err "未识别的 SUSFS 仓库目录结构，请检查 SUSFS_REPO 与 SUSFS_BRANCH。"
     fi
 
     # 若补丁意外改动了 KernelSU 目录，回滚以保留 BakaSU 原生 SUSFS 适配
@@ -173,7 +238,7 @@ integrate_susfs() {
     fi
 
     rm -rf "${susfs_tmp}"
-    log "SUSFS 集成完成。"
+    log "SUSFS 集成与 inline hook 注入完成。"
 }
 
 # ----------------------- 3. MIUI / HyperOS DTS 差异适配 ---------------------
@@ -306,6 +371,7 @@ configure_kernel() {
     if [[ "${ENABLE_BAKASU}" == "true" ]]; then
         log "写入 BakaSU Kconfig 选项..."
         ${sc} --enable KSU
+        ${sc} --enable THREAD_INFO_IN_TASK
         ${sc} --enable KALLSYMS
         ${sc} --enable KALLSYMS_ALL
         # 4.19 非 GKI 不支持 Tracepoint Syscall Redirect Hook
@@ -313,7 +379,7 @@ configure_kernel() {
         ${sc} --disable KSU_KPROBES_HOOK
 
         if [[ "${ENABLE_SUSFS}" == "true" ]]; then
-            log "写入 SUSFS Kconfig 选项（由 SUSFS 提供 inline hook）..."
+            log "写入 SUSFS v2.4.0 Kconfig 选项（由 SUSFS 提供 inline hook）..."
             ${sc} --disable KSU_MANUAL_HOOK
             ${sc} --enable KSU_SUSFS
             ${sc} --enable KSU_SUSFS_SUS_PATH
@@ -325,6 +391,7 @@ configure_kernel() {
             ${sc} --enable KSU_SUSFS_SPOOF_CMDLINE_OR_BOOTCONFIG
             ${sc} --enable KSU_SUSFS_OPEN_REDIRECT
             ${sc} --enable KSU_SUSFS_SUS_MAP
+            ${sc} --enable KSU_SUSFS_PRIORITY_UID_FILTER
             # Non-GKI 4.19 不支持 SUS_SU
             ${sc} --disable KSU_SUSFS_SUS_SU
         else
